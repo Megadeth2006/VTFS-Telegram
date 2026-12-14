@@ -10,6 +10,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <linux/mm.h>
 
 #define MODULE_NAME "vtfs"
 #define ROOT_INO 1000
