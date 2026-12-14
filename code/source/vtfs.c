@@ -2,16 +2,19 @@
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/list.h>
+#include <linux/minmax.h>
 #include <linux/mnt_idmapping.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/printk.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/uaccess.h>
 
 #define MODULE_NAME "vtfs"
 #define ROOT_INO 1000
 #define MAX_NAME_LEN 255
+#define MAX_RW_CHUNK (64 * 1024)
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("secs-dev");
@@ -19,7 +22,7 @@ MODULE_DESCRIPTION("A simple FS kernel module");
 
 #define LOG(fmt, ...) pr_info("[" MODULE_NAME "]: " fmt, ##__VA_ARGS__)
 
-/* хранилище в RAM - часть 6 таски*/
+/* =================== Хранилище в RAM (Части 6–9) =================== */
 
 struct vtfs_node {
   ino_t ino;
@@ -249,11 +252,161 @@ static int ram_rmdir(ino_t parent_ino, const char *name) {
   return 0;
 }
 
-/* слой VFS части 6–7 */
+static int ram_link(ino_t target_ino, ino_t new_parent_ino, const char *new_name) {
+  struct vtfs_node *target_node, *parent_node;
+  struct vtfs_entry *entry;
+
+  if (strlen(new_name) > MAX_NAME_LEN)
+    return -ENAMETOOLONG;
+
+  mutex_lock(&vtfs_lock);
+  parent_node = ram_find_node(new_parent_ino);
+  if (!parent_node || !S_ISDIR(parent_node->mode)) {
+    mutex_unlock(&vtfs_lock);
+    return -ENOENT;
+  }
+  if (ram_find_entry(new_parent_ino, new_name) != NULL) {
+    mutex_unlock(&vtfs_lock);
+    return -EEXIST;
+  }
+  target_node = ram_find_node(target_ino);
+  if (!target_node) {
+    mutex_unlock(&vtfs_lock);
+    return -ENOENT;
+  }
+  if (S_ISDIR(target_node->mode)) {
+    mutex_unlock(&vtfs_lock);
+    return -EPERM;
+  }
+
+  entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+  if (!entry) {
+    mutex_unlock(&vtfs_lock);
+    return -ENOMEM;
+  }
+  entry->parent_ino = new_parent_ino;
+  strscpy(entry->name, new_name, sizeof(entry->name));
+  entry->node = target_node;
+  list_add_tail(&entry->list, &vtfs_entries);
+
+  target_node->nlink++;
+  mutex_unlock(&vtfs_lock);
+  return 0;
+}
+
+static int ram_truncate(ino_t ino, size_t new_size) {
+  struct vtfs_node *node;
+  char *new_buf;
+
+  mutex_lock(&vtfs_lock);
+  node = ram_find_node(ino);
+  if (!node) {
+    mutex_unlock(&vtfs_lock);
+    return -ENOENT;
+  }
+  if (S_ISDIR(node->mode)) {
+    mutex_unlock(&vtfs_lock);
+    return -EISDIR;
+  }
+
+  if (new_size == 0) {
+    kfree(node->data);
+    node->data = NULL;
+    node->size = 0;
+  } else if (new_size != node->size) {
+    new_buf = krealloc(node->data, new_size, GFP_KERNEL);
+    if (!new_buf) {
+      mutex_unlock(&vtfs_lock);
+      return -ENOMEM;
+    }
+    if (new_size > node->size)
+      memset(new_buf + node->size, 0, new_size - node->size);
+    node->data = new_buf;
+    node->size = new_size;
+  }
+  mutex_unlock(&vtfs_lock);
+  return 0;
+}
+
+static ssize_t ram_read(ino_t ino, loff_t offset, size_t len, char **out_kbuf) {
+  struct vtfs_node *node;
+  size_t avail, to_read;
+  char *kbuf;
+
+  if (offset < 0)
+    return -EINVAL;
+  if (len == 0)
+    return 0;
+
+  mutex_lock(&vtfs_lock);
+  node = ram_find_node(ino);
+  if (!node) {
+    mutex_unlock(&vtfs_lock);
+    return -ENOENT;
+  }
+  if ((size_t)offset >= node->size) {
+    mutex_unlock(&vtfs_lock);
+    return 0;
+  }
+
+  avail = node->size - (size_t)offset;
+  to_read = min3(len, avail, (size_t)MAX_RW_CHUNK);
+
+  kbuf = kmalloc(to_read, GFP_KERNEL);
+  if (!kbuf) {
+    mutex_unlock(&vtfs_lock);
+    return -ENOMEM;
+  }
+  memcpy(kbuf, node->data + offset, to_read);
+  mutex_unlock(&vtfs_lock);
+
+  *out_kbuf = kbuf;
+  return (ssize_t)to_read;
+}
+
+static ssize_t ram_write(ino_t ino, loff_t *offset, const char *kbuf,
+                         size_t len, bool append, size_t *out_new_size) {
+  struct vtfs_node *node;
+  size_t pos, end_pos;
+  char *new_buf;
+
+  if (*offset < 0)
+    return -EINVAL;
+
+  mutex_lock(&vtfs_lock);
+  node = ram_find_node(ino);
+  if (!node) {
+    mutex_unlock(&vtfs_lock);
+    return -ENOENT;
+  }
+
+  pos = append ? node->size : (size_t)*offset;
+  end_pos = pos + len;
+
+  if (end_pos > node->size) {
+    new_buf = krealloc(node->data, end_pos, GFP_KERNEL);
+    if (!new_buf) {
+      mutex_unlock(&vtfs_lock);
+      return -ENOMEM;
+    }
+    if (pos > node->size)
+      memset(new_buf + node->size, 0, pos - node->size);
+    node->data = new_buf;
+    node->size = end_pos;
+  }
+
+  memcpy(node->data + pos, kbuf, len);
+  *offset = (loff_t)end_pos;
+  *out_new_size = node->size;
+  mutex_unlock(&vtfs_lock);
+  return (ssize_t)len;
+}
+
+/* =================== Слой VFS (Части 6–9) =================== */
 
 static struct inode_operations vtfs_inode_ops;
 static struct file_operations vtfs_dir_ops;
-static struct file_operations vtfs_file_ops = {};
+static struct file_operations vtfs_file_ops;
 
 static struct inode *vtfs_iget(
     struct super_block *sb,
@@ -368,6 +521,107 @@ static int vtfs_rmdir(struct inode *parent_inode, struct dentry *child_dentry) {
   return simple_rmdir(parent_inode, child_dentry);
 }
 
+static int vtfs_link(
+    struct dentry *old_dentry,
+    struct inode *parent_dir,
+    struct dentry *new_dentry
+) {
+  struct inode *inode = d_inode(old_dentry);
+  int err;
+
+  if (S_ISDIR(inode->i_mode))
+    return -EPERM;
+
+  err = ram_link(inode->i_ino, parent_dir->i_ino, new_dentry->d_name.name);
+  if (err)
+    return err;
+
+  inc_nlink(inode);
+  ihold(inode);
+  d_instantiate(new_dentry, inode);
+  return 0;
+}
+
+static int vtfs_setattr(
+    struct mnt_idmap *idmap,
+    struct dentry *dentry,
+    struct iattr *attr
+) {
+  struct inode *inode = d_inode(dentry);
+  int err;
+
+  err = setattr_prepare(idmap, dentry, attr);
+  if (err)
+    return err;
+
+  if (attr->ia_valid & ATTR_SIZE) {
+    err = ram_truncate(inode->i_ino, (size_t)attr->ia_size);
+    if (err)
+      return err;
+    truncate_setsize(inode, attr->ia_size);
+  }
+
+  setattr_copy(idmap, inode, attr);
+  return 0;
+}
+
+static ssize_t vtfs_read(
+    struct file *filp,
+    char __user *buffer,
+    size_t len,
+    loff_t *offset
+) {
+  struct inode *inode = file_inode(filp);
+  char *kbuf = NULL;
+  ssize_t read_bytes;
+
+  read_bytes = ram_read(inode->i_ino, *offset, len, &kbuf);
+  if (read_bytes <= 0)
+    return read_bytes;
+
+  if (copy_to_user(buffer, kbuf, (size_t)read_bytes) != 0) {
+    kfree(kbuf);
+    return -EFAULT;
+  }
+
+  kfree(kbuf);
+  *offset += read_bytes;
+  return read_bytes;
+}
+
+static ssize_t vtfs_write(
+    struct file *filp,
+    const char __user *buffer,
+    size_t len,
+    loff_t *offset
+) {
+  struct inode *inode = file_inode(filp);
+  char *kbuf;
+  ssize_t written;
+  size_t new_size = 0;
+
+  if (len == 0)
+    return 0;
+
+  kbuf = kmalloc(len, GFP_KERNEL);
+  if (!kbuf)
+    return -ENOMEM;
+
+  if (copy_from_user(kbuf, buffer, len) != 0) {
+    kfree(kbuf);
+    return -EFAULT;
+  }
+
+  written = ram_write(inode->i_ino, offset, kbuf, len,
+                      (filp->f_flags & O_APPEND) != 0, &new_size);
+  kfree(kbuf);
+  if (written < 0)
+    return written;
+
+  i_size_write(inode, (loff_t)new_size);
+  return written;
+}
+
 static int vtfs_iterate_shared(struct file *filp, struct dir_context *ctx) {
   struct inode *dir_inode = file_inode(filp);
   struct vtfs_entry *entry;
@@ -402,10 +656,17 @@ static struct inode_operations vtfs_inode_ops = {
     .unlink = vtfs_unlink,
     .mkdir = vtfs_mkdir,
     .rmdir = vtfs_rmdir,
+    .link = vtfs_link,
+    .setattr = vtfs_setattr,
 };
 
 static struct file_operations vtfs_dir_ops = {
     .iterate_shared = vtfs_iterate_shared,
+};
+
+static struct file_operations vtfs_file_ops = {
+    .read = vtfs_read,
+    .write = vtfs_write,
 };
 
 static int vtfs_fill_super(struct super_block *sb, void *data, int silent) {
