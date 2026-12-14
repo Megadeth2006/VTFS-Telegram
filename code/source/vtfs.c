@@ -1,409 +1,192 @@
 #include <linux/err.h>
 #include <linux/fs.h>
 #include <linux/init.h>
-#include <linux/list.h>
 #include <linux/minmax.h>
+#include <linux/mm.h>
 #include <linux/mnt_idmapping.h>
 #include <linux/module.h>
-#include <linux/mutex.h>
 #include <linux/printk.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
-#include <linux/mm.h>
+
+#include "http.h"
 
 #define MODULE_NAME "vtfs"
 #define ROOT_INO 1000
 #define MAX_NAME_LEN 255
-#define MAX_RW_CHUNK (64 * 1024)
+#define WRITE_CHUNK 512
+#define READ_CHUNK 4096
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("secs-dev");
-MODULE_DESCRIPTION("A simple FS kernel module");
+MODULE_DESCRIPTION("VTFS kernel module with HTTP/Telegram backend");
 
 #define LOG(fmt, ...) pr_info("[" MODULE_NAME "]: " fmt, ##__VA_ARGS__)
 
-/* =================== Хранилище в RAM (Части 6–9) =================== */
+static char vtfs_token[256] = "vtfs";
 
-struct vtfs_node {
-  ino_t ino;
-  umode_t mode;
-  unsigned int nlink;
-  size_t size;
-  char *data;
-  struct list_head list;
-};
+struct vtfs_wire_meta {
+  u64 ino;
+  u32 mode;
+  u32 nlink;
+  u64 size;
+} __attribute__((packed));
 
-struct vtfs_entry {
-  ino_t parent_ino;
-  char name[MAX_NAME_LEN + 1];
-  struct vtfs_node *node;
-  struct list_head list;
-};
+/* =================== HTTP-прослойка (Часть 10) =================== */
 
-struct vtfs_node_meta {
-  ino_t ino;
-  umode_t mode;
-  unsigned int nlink;
-  size_t size;
-};
-
-static LIST_HEAD(vtfs_nodes);
-static LIST_HEAD(vtfs_entries);
-static DEFINE_MUTEX(vtfs_lock);
-static ino_t next_ino = ROOT_INO + 1;
-
-static struct vtfs_node *ram_find_node(ino_t ino) {
-  struct vtfs_node *node;
-  list_for_each_entry(node, &vtfs_nodes, list) {
-    if (node->ino == ino)
-      return node;
-  }
-  return NULL;
+static int map_http_err(int64_t ret) {
+  if (ret == 0)
+    return 0;
+  if (ret > 0)
+    return -(int)ret;
+  pr_err("[" MODULE_NAME "]: vtfs_http_call transport error: %lld\n", ret);
+  return -EIO;
 }
 
-static struct vtfs_entry *ram_find_entry(ino_t parent_ino, const char *name) {
-  struct vtfs_entry *entry;
-  list_for_each_entry(entry, &vtfs_entries, list) {
-    if (entry->parent_ino == parent_ino && strcmp(entry->name, name) == 0)
-      return entry;
-  }
-  return NULL;
+static char *alloc_encoded(const char *src) {
+  size_t len = strlen(src);
+  char *dst = kmalloc(len * 3 + 1, GFP_KERNEL);
+  if (dst)
+    encode(src, dst);
+  return dst;
 }
 
-static bool ram_has_children(ino_t dir_ino) {
-  struct vtfs_entry *entry;
-  list_for_each_entry(entry, &vtfs_entries, list) {
-    if (entry->parent_ino == dir_ino)
-      return true;
-  }
-  return false;
+static int http_init_root(struct vtfs_wire_meta *meta) {
+  int64_t ret = vtfs_http_call(vtfs_token, "init_root", (char *)meta,
+                               sizeof(*meta), 0);
+  return map_http_err(ret);
 }
 
-static void ram_clear(void) {
-  struct vtfs_entry *entry, *tmp_e;
-  struct vtfs_node *node, *tmp_n;
+static int http_lookup(ino_t parent_ino, const char *name,
+                       struct vtfs_wire_meta *meta) {
+  char p_ino[32];
+  char *enc_name = alloc_encoded(name);
+  int64_t ret;
 
-  mutex_lock(&vtfs_lock);
-  list_for_each_entry_safe(entry, tmp_e, &vtfs_entries, list) {
-    list_del(&entry->list);
-    kfree(entry);
-  }
-  list_for_each_entry_safe(node, tmp_n, &vtfs_nodes, list) {
-    list_del(&node->list);
-    kfree(node->data);
-    kfree(node);
-  }
-  next_ino = ROOT_INO + 1;
-  mutex_unlock(&vtfs_lock);
-}
-
-static int ram_init_root(struct vtfs_node_meta *out_meta) {
-  struct vtfs_node *root;
-
-  ram_clear();
-  mutex_lock(&vtfs_lock);
-  root = kzalloc(sizeof(*root), GFP_KERNEL);
-  if (!root) {
-    mutex_unlock(&vtfs_lock);
+  if (!enc_name)
     return -ENOMEM;
-  }
-  root->ino = ROOT_INO;
-  root->mode = S_IFDIR | 0777;
-  root->nlink = 2;
-  root->size = 0;
-  root->data = NULL;
-  list_add_tail(&root->list, &vtfs_nodes);
 
-  out_meta->ino = root->ino;
-  out_meta->mode = root->mode;
-  out_meta->nlink = root->nlink;
-  out_meta->size = root->size;
-  mutex_unlock(&vtfs_lock);
-  return 0;
+  snprintf(p_ino, sizeof(p_ino), "%lu", parent_ino);
+  ret = vtfs_http_call(vtfs_token, "lookup", (char *)meta, sizeof(*meta), 2,
+                       "parent_ino", p_ino, "name", enc_name);
+  kfree(enc_name);
+  return map_http_err(ret);
 }
 
-static int ram_lookup(ino_t parent_ino, const char *name, struct vtfs_node_meta *out_meta) {
-  struct vtfs_entry *entry;
-
-  mutex_lock(&vtfs_lock);
-  entry = ram_find_entry(parent_ino, name);
-  if (!entry) {
-    mutex_unlock(&vtfs_lock);
-    return -ENOENT;
-  }
-  out_meta->ino = entry->node->ino;
-  out_meta->mode = entry->node->mode;
-  out_meta->nlink = entry->node->nlink;
-  out_meta->size = entry->node->size;
-  mutex_unlock(&vtfs_lock);
-  return 0;
-}
-
-static int ram_create(ino_t parent_ino, const char *name, umode_t mode,
-                      struct vtfs_node_meta *out_meta) {
-  struct vtfs_node *parent_node, *node;
-  struct vtfs_entry *entry;
+static int http_create(ino_t parent_ino, const char *name, umode_t mode,
+                       struct vtfs_wire_meta *meta) {
+  char p_ino[32], mode_s[32];
+  char *enc_name;
+  int64_t ret;
 
   if (strlen(name) > MAX_NAME_LEN)
     return -ENAMETOOLONG;
 
-  mutex_lock(&vtfs_lock);
-  parent_node = ram_find_node(parent_ino);
-  if (!parent_node || !S_ISDIR(parent_node->mode)) {
-    mutex_unlock(&vtfs_lock);
-    return -ENOENT;
-  }
-  if (ram_find_entry(parent_ino, name) != NULL) {
-    mutex_unlock(&vtfs_lock);
-    return -EEXIST;
-  }
-
-  node = kzalloc(sizeof(*node), GFP_KERNEL);
-  entry = kzalloc(sizeof(*entry), GFP_KERNEL);
-  if (!node || !entry) {
-    kfree(node);
-    kfree(entry);
-    mutex_unlock(&vtfs_lock);
+  enc_name = alloc_encoded(name);
+  if (!enc_name)
     return -ENOMEM;
-  }
 
-  node->ino = next_ino++;
-  node->mode = mode;
-  node->nlink = S_ISDIR(mode) ? 2 : 1;
-  node->size = 0;
-  node->data = NULL;
-  list_add_tail(&node->list, &vtfs_nodes);
+  snprintf(p_ino, sizeof(p_ino), "%lu", parent_ino);
+  snprintf(mode_s, sizeof(mode_s), "%u", mode);
 
-  entry->parent_ino = parent_ino;
-  strscpy(entry->name, name, sizeof(entry->name));
-  entry->node = node;
-  list_add_tail(&entry->list, &vtfs_entries);
-
-  if (S_ISDIR(mode))
-    parent_node->nlink++;
-
-  out_meta->ino = node->ino;
-  out_meta->mode = node->mode;
-  out_meta->nlink = node->nlink;
-  out_meta->size = node->size;
-  mutex_unlock(&vtfs_lock);
-  return 0;
+  ret = vtfs_http_call(vtfs_token, "create", (char *)meta, sizeof(*meta), 3,
+                       "parent_ino", p_ino, "name", enc_name, "mode", mode_s);
+  kfree(enc_name);
+  return map_http_err(ret);
 }
 
-static int ram_unlink(ino_t parent_ino, const char *name) {
-  struct vtfs_entry *entry;
-  struct vtfs_node *node;
+static int http_unlink(ino_t parent_ino, const char *name) {
+  char p_ino[32], dummy[16];
+  char *enc_name = alloc_encoded(name);
+  int64_t ret;
 
-  mutex_lock(&vtfs_lock);
-  entry = ram_find_entry(parent_ino, name);
-  if (!entry) {
-    mutex_unlock(&vtfs_lock);
-    return -ENOENT;
-  }
-  node = entry->node;
-  if (S_ISDIR(node->mode)) {
-    mutex_unlock(&vtfs_lock);
-    return -EISDIR;
-  }
+  if (!enc_name)
+    return -ENOMEM;
 
-  list_del(&entry->list);
-  kfree(entry);
-
-  if (node->nlink > 0)
-    node->nlink--;
-  if (node->nlink == 0) {
-    list_del(&node->list);
-    kfree(node->data);
-    kfree(node);
-  }
-  mutex_unlock(&vtfs_lock);
-  return 0;
+  snprintf(p_ino, sizeof(p_ino), "%lu", parent_ino);
+  ret = vtfs_http_call(vtfs_token, "unlink", dummy, sizeof(dummy), 2,
+                       "parent_ino", p_ino, "name", enc_name);
+  kfree(enc_name);
+  return map_http_err(ret);
 }
 
-static int ram_rmdir(ino_t parent_ino, const char *name) {
-  struct vtfs_entry *entry;
-  struct vtfs_node *node, *parent_node;
+static int http_rmdir(ino_t parent_ino, const char *name) {
+  char p_ino[32], dummy[16];
+  char *enc_name = alloc_encoded(name);
+  int64_t ret;
 
-  mutex_lock(&vtfs_lock);
-  entry = ram_find_entry(parent_ino, name);
-  if (!entry) {
-    mutex_unlock(&vtfs_lock);
-    return -ENOENT;
-  }
-  node = entry->node;
-  if (!S_ISDIR(node->mode)) {
-    mutex_unlock(&vtfs_lock);
-    return -ENOTDIR;
-  }
-  if (ram_has_children(node->ino)) {
-    mutex_unlock(&vtfs_lock);
-    return -ENOTEMPTY;
-  }
+  if (!enc_name)
+    return -ENOMEM;
 
-  parent_node = ram_find_node(parent_ino);
-  if (parent_node && parent_node->nlink > 0)
-    parent_node->nlink--;
-
-  list_del(&entry->list);
-  kfree(entry);
-  list_del(&node->list);
-  kfree(node);
-  mutex_unlock(&vtfs_lock);
-  return 0;
+  snprintf(p_ino, sizeof(p_ino), "%lu", parent_ino);
+  ret = vtfs_http_call(vtfs_token, "rmdir", dummy, sizeof(dummy), 2,
+                       "parent_ino", p_ino, "name", enc_name);
+  kfree(enc_name);
+  return map_http_err(ret);
 }
 
-static int ram_link(ino_t target_ino, ino_t new_parent_ino, const char *new_name) {
-  struct vtfs_node *target_node, *parent_node;
-  struct vtfs_entry *entry;
+static int http_link(ino_t target_ino, ino_t new_parent_ino, const char *name) {
+  char t_ino[32], p_ino[32], dummy[16];
+  char *enc_name;
+  int64_t ret;
 
-  if (strlen(new_name) > MAX_NAME_LEN)
+  if (strlen(name) > MAX_NAME_LEN)
     return -ENAMETOOLONG;
 
-  mutex_lock(&vtfs_lock);
-  parent_node = ram_find_node(new_parent_ino);
-  if (!parent_node || !S_ISDIR(parent_node->mode)) {
-    mutex_unlock(&vtfs_lock);
-    return -ENOENT;
-  }
-  if (ram_find_entry(new_parent_ino, new_name) != NULL) {
-    mutex_unlock(&vtfs_lock);
-    return -EEXIST;
-  }
-  target_node = ram_find_node(target_ino);
-  if (!target_node) {
-    mutex_unlock(&vtfs_lock);
-    return -ENOENT;
-  }
-  if (S_ISDIR(target_node->mode)) {
-    mutex_unlock(&vtfs_lock);
-    return -EPERM;
-  }
-
-  entry = kzalloc(sizeof(*entry), GFP_KERNEL);
-  if (!entry) {
-    mutex_unlock(&vtfs_lock);
+  enc_name = alloc_encoded(name);
+  if (!enc_name)
     return -ENOMEM;
-  }
-  entry->parent_ino = new_parent_ino;
-  strscpy(entry->name, new_name, sizeof(entry->name));
-  entry->node = target_node;
-  list_add_tail(&entry->list, &vtfs_entries);
 
-  target_node->nlink++;
-  mutex_unlock(&vtfs_lock);
-  return 0;
+  snprintf(t_ino, sizeof(t_ino), "%lu", target_ino);
+  snprintf(p_ino, sizeof(p_ino), "%lu", new_parent_ino);
+  ret = vtfs_http_call(vtfs_token, "link", dummy, sizeof(dummy), 3,
+                       "ino", t_ino, "parent_ino", p_ino, "name", enc_name);
+  kfree(enc_name);
+  return map_http_err(ret);
 }
 
-static int ram_truncate(ino_t ino, size_t new_size) {
-  struct vtfs_node *node;
-  char *new_buf;
+static int http_truncate(ino_t ino, size_t new_size) {
+  char ino_s[32], sz_s[32], dummy[16];
+  int64_t ret;
 
-  mutex_lock(&vtfs_lock);
-  node = ram_find_node(ino);
-  if (!node) {
-    mutex_unlock(&vtfs_lock);
-    return -ENOENT;
-  }
-  if (S_ISDIR(node->mode)) {
-    mutex_unlock(&vtfs_lock);
-    return -EISDIR;
-  }
-
-  if (new_size == 0) {
-    kfree(node->data);
-    node->data = NULL;
-    node->size = 0;
-  } else if (new_size != node->size) {
-    new_buf = krealloc(node->data, new_size, GFP_KERNEL);
-    if (!new_buf) {
-      mutex_unlock(&vtfs_lock);
-      return -ENOMEM;
-    }
-    if (new_size > node->size)
-      memset(new_buf + node->size, 0, new_size - node->size);
-    node->data = new_buf;
-    node->size = new_size;
-  }
-  mutex_unlock(&vtfs_lock);
-  return 0;
+  snprintf(ino_s, sizeof(ino_s), "%lu", ino);
+  snprintf(sz_s, sizeof(sz_s), "%zu", new_size);
+  ret = vtfs_http_call(vtfs_token, "truncate", dummy, sizeof(dummy), 2,
+                       "ino", ino_s, "size", sz_s);
+  return map_http_err(ret);
 }
 
-static ssize_t ram_read(ino_t ino, loff_t offset, size_t len, char **out_kbuf) {
-  struct vtfs_node *node;
-  size_t avail, to_read;
-  char *kbuf;
+static int http_write_chunk(ino_t ino, loff_t offset, bool append,
+                            const char *data, size_t len, u64 *out_new_size) {
+  char ino_s[32], off_s[32];
+  char *hex_buf;
+  size_t i;
+  u64 resp_size = 0;
+  int64_t ret;
 
-  if (offset < 0)
-    return -EINVAL;
-  if (len == 0)
-    return 0;
-
-  mutex_lock(&vtfs_lock);
-  node = ram_find_node(ino);
-  if (!node) {
-    mutex_unlock(&vtfs_lock);
-    return -ENOENT;
-  }
-  if ((size_t)offset >= node->size) {
-    mutex_unlock(&vtfs_lock);
-    return 0;
-  }
-
-  avail = node->size - (size_t)offset;
-  to_read = min3(len, avail, (size_t)MAX_RW_CHUNK);
-
-  kbuf = kmalloc(to_read, GFP_KERNEL);
-  if (!kbuf) {
-    mutex_unlock(&vtfs_lock);
+  hex_buf = kmalloc(len * 2 + 1, GFP_KERNEL);
+  if (!hex_buf)
     return -ENOMEM;
-  }
-  memcpy(kbuf, node->data + offset, to_read);
-  mutex_unlock(&vtfs_lock);
 
-  *out_kbuf = kbuf;
-  return (ssize_t)to_read;
+  for (i = 0; i < len; i++)
+    sprintf(hex_buf + i * 2, "%02x", (unsigned char)data[i]);
+  hex_buf[len * 2] = '\0';
+
+  snprintf(ino_s, sizeof(ino_s), "%lu", ino);
+  snprintf(off_s, sizeof(off_s), "%lld", offset);
+
+  ret = vtfs_http_call(vtfs_token, "write", (char *)&resp_size, sizeof(resp_size), 4,
+                       "ino", ino_s, "offset", off_s,
+                       "append", append ? "1" : "0", "data", hex_buf);
+  kfree(hex_buf);
+
+  if (ret == 0)
+    *out_new_size = resp_size;
+  return map_http_err(ret);
 }
 
-static ssize_t ram_write(ino_t ino, loff_t *offset, const char *kbuf,
-                         size_t len, bool append, size_t *out_new_size) {
-  struct vtfs_node *node;
-  size_t pos, end_pos;
-  char *new_buf;
-
-  if (*offset < 0)
-    return -EINVAL;
-
-  mutex_lock(&vtfs_lock);
-  node = ram_find_node(ino);
-  if (!node) {
-    mutex_unlock(&vtfs_lock);
-    return -ENOENT;
-  }
-
-  pos = append ? node->size : (size_t)*offset;
-  end_pos = pos + len;
-
-  if (end_pos > node->size) {
-    new_buf = krealloc(node->data, end_pos, GFP_KERNEL);
-    if (!new_buf) {
-      mutex_unlock(&vtfs_lock);
-      return -ENOMEM;
-    }
-    if (pos > node->size)
-      memset(new_buf + node->size, 0, pos - node->size);
-    node->data = new_buf;
-    node->size = end_pos;
-  }
-
-  memcpy(node->data + pos, kbuf, len);
-  *offset = (loff_t)end_pos;
-  *out_new_size = node->size;
-  mutex_unlock(&vtfs_lock);
-  return (ssize_t)len;
-}
-
-/* =================== Слой VFS (Части 6–9) =================== */
+/* =================== Слой VFS =================== */
 
 static struct inode_operations vtfs_inode_ops;
 static struct file_operations vtfs_dir_ops;
@@ -412,16 +195,16 @@ static struct file_operations vtfs_file_ops;
 static struct inode *vtfs_iget(
     struct super_block *sb,
     const struct inode *dir,
-    const struct vtfs_node_meta *meta
+    const struct vtfs_wire_meta *meta
 ) {
-  struct inode *inode = iget_locked(sb, meta->ino);
+  struct inode *inode = iget_locked(sb, (unsigned long)meta->ino);
   if (!inode)
     return ERR_PTR(-ENOMEM);
 
   if (inode->i_state & I_NEW) {
-    inode_init_owner(&nop_mnt_idmap, inode, dir, meta->mode);
+    inode_init_owner(&nop_mnt_idmap, inode, dir, (umode_t)meta->mode);
     set_nlink(inode, meta->nlink);
-    inode->i_size = meta->size;
+    inode->i_size = (loff_t)meta->size;
     if (S_ISDIR(meta->mode)) {
       inode->i_op = &vtfs_inode_ops;
       inode->i_fop = &vtfs_dir_ops;
@@ -432,7 +215,7 @@ static struct inode *vtfs_iget(
     unlock_new_inode(inode);
   } else {
     set_nlink(inode, meta->nlink);
-    inode->i_size = meta->size;
+    inode->i_size = (loff_t)meta->size;
   }
   return inode;
 }
@@ -442,18 +225,20 @@ static struct dentry *vtfs_lookup(
     struct dentry *child_dentry,
     unsigned int flag
 ) {
-  struct vtfs_node_meta meta;
+  struct vtfs_wire_meta meta;
   struct inode *inode = NULL;
   int err;
 
   if (child_dentry->d_name.len > MAX_NAME_LEN)
     return ERR_PTR(-ENAMETOOLONG);
 
-  err = ram_lookup(parent_inode->i_ino, child_dentry->d_name.name, &meta);
+  err = http_lookup(parent_inode->i_ino, child_dentry->d_name.name, &meta);
   if (err == 0) {
     inode = vtfs_iget(parent_inode->i_sb, parent_inode, &meta);
     if (IS_ERR(inode))
       return ERR_CAST(inode);
+  } else if (err != -ENOENT) {
+    return ERR_PTR(err);
   }
   return d_splice_alias(inode, child_dentry);
 }
@@ -465,12 +250,12 @@ static int vtfs_create(
     umode_t mode,
     bool excl
 ) {
-  struct vtfs_node_meta meta;
+  struct vtfs_wire_meta meta;
   struct inode *inode;
   int err;
 
-  err = ram_create(parent_inode->i_ino, child_dentry->d_name.name,
-                   S_IFREG | 0777, &meta);
+  err = http_create(parent_inode->i_ino, child_dentry->d_name.name,
+                    S_IFREG | 0777, &meta);
   if (err)
     return err;
 
@@ -483,7 +268,7 @@ static int vtfs_create(
 }
 
 static int vtfs_unlink(struct inode *parent_inode, struct dentry *child_dentry) {
-  int err = ram_unlink(parent_inode->i_ino, child_dentry->d_name.name);
+  int err = http_unlink(parent_inode->i_ino, child_dentry->d_name.name);
   if (err)
     return err;
 
@@ -496,12 +281,12 @@ static int vtfs_mkdir(
     struct dentry *child_dentry,
     umode_t mode
 ) {
-  struct vtfs_node_meta meta;
+  struct vtfs_wire_meta meta;
   struct inode *inode;
   int err;
 
-  err = ram_create(parent_inode->i_ino, child_dentry->d_name.name,
-                   S_IFDIR | 0777, &meta);
+  err = http_create(parent_inode->i_ino, child_dentry->d_name.name,
+                    S_IFDIR | 0777, &meta);
   if (err)
     return err;
 
@@ -515,7 +300,7 @@ static int vtfs_mkdir(
 }
 
 static int vtfs_rmdir(struct inode *parent_inode, struct dentry *child_dentry) {
-  int err = ram_rmdir(parent_inode->i_ino, child_dentry->d_name.name);
+  int err = http_rmdir(parent_inode->i_ino, child_dentry->d_name.name);
   if (err)
     return err;
 
@@ -533,7 +318,7 @@ static int vtfs_link(
   if (S_ISDIR(inode->i_mode))
     return -EPERM;
 
-  err = ram_link(inode->i_ino, parent_dir->i_ino, new_dentry->d_name.name);
+  err = http_link(inode->i_ino, parent_dir->i_ino, new_dentry->d_name.name);
   if (err)
     return err;
 
@@ -556,7 +341,7 @@ static int vtfs_setattr(
     return err;
 
   if (attr->ia_valid & ATTR_SIZE) {
-    err = ram_truncate(inode->i_ino, (size_t)attr->ia_size);
+    err = http_truncate(inode->i_ino, (size_t)attr->ia_size);
     if (err)
       return err;
     truncate_setsize(inode, attr->ia_size);
@@ -573,21 +358,53 @@ static ssize_t vtfs_read(
     loff_t *offset
 ) {
   struct inode *inode = file_inode(filp);
-  char *kbuf = NULL;
-  ssize_t read_bytes;
+  size_t to_req;
+  char *resp;
+  u64 nbytes = 0;
+  char ino_s[32], off_s[32], len_s[32];
+  int err;
 
-  read_bytes = ram_read(inode->i_ino, *offset, len, &kbuf);
-  if (read_bytes <= 0)
-    return read_bytes;
+  if (len == 0)
+    return 0;
+  if (*offset < 0)
+    return -EINVAL;
 
-  if (copy_to_user(buffer, kbuf, (size_t)read_bytes) != 0) {
-    kfree(kbuf);
+  to_req = min(len, (size_t)READ_CHUNK);
+  resp = kmalloc(sizeof(u64) + to_req, GFP_KERNEL);
+  if (!resp)
+    return -ENOMEM;
+
+  snprintf(ino_s, sizeof(ino_s), "%lu", inode->i_ino);
+  snprintf(off_s, sizeof(off_s), "%lld", *offset);
+  snprintf(len_s, sizeof(len_s), "%zu", to_req);
+
+  err = map_http_err(vtfs_http_call(vtfs_token, "read", resp,
+                                    sizeof(u64) + to_req, 3,
+                                    "ino", ino_s, "offset", off_s,
+                                    "len", len_s));
+  if (err) {
+    kfree(resp);
+    return err;
+  }
+
+  memcpy(&nbytes, resp, sizeof(u64));
+  if (nbytes > to_req) {
+    kfree(resp);
+    return -EIO;
+  }
+  if (nbytes == 0) {
+    kfree(resp);
+    return 0;
+  }
+
+  if (copy_to_user(buffer, resp + sizeof(u64), (size_t)nbytes) != 0) {
+    kfree(resp);
     return -EFAULT;
   }
 
-  kfree(kbuf);
-  *offset += read_bytes;
-  return read_bytes;
+  kfree(resp);
+  *offset += (loff_t)nbytes;
+  return (ssize_t)nbytes;
 }
 
 static ssize_t vtfs_write(
@@ -598,11 +415,13 @@ static ssize_t vtfs_write(
 ) {
   struct inode *inode = file_inode(filp);
   char *kbuf;
-  ssize_t written;
-  size_t new_size = 0;
+  size_t done = 0;
+  bool append = (filp->f_flags & O_APPEND) != 0;
 
   if (len == 0)
     return 0;
+  if (*offset < 0)
+    return -EINVAL;
 
   kbuf = kmalloc(len, GFP_KERNEL);
   if (!kbuf)
@@ -613,41 +432,80 @@ static ssize_t vtfs_write(
     return -EFAULT;
   }
 
-  written = ram_write(inode->i_ino, offset, kbuf, len,
-                      (filp->f_flags & O_APPEND) != 0, &new_size);
-  kfree(kbuf);
-  if (written < 0)
-    return written;
+  while (done < len) {
+    size_t chunk = min((size_t)(len - done), (size_t)WRITE_CHUNK);
+    loff_t cur_off = append ? 0 : (*offset + (loff_t)done);
+    u64 new_size = 0;
+    int err = http_write_chunk(inode->i_ino, cur_off, append,
+                               kbuf + done, chunk, &new_size);
+    if (err) {
+      kfree(kbuf);
+      return done > 0 ? (ssize_t)done : err;
+    }
+    i_size_write(inode, (loff_t)new_size);
+    if (append)
+      *offset = (loff_t)new_size;
+    done += chunk;
+  }
 
-  i_size_write(inode, (loff_t)new_size);
-  return written;
+  if (!append)
+    *offset += (loff_t)done;
+
+  kfree(kbuf);
+  return (ssize_t)done;
 }
 
 static int vtfs_iterate_shared(struct file *filp, struct dir_context *ctx) {
   struct inode *dir_inode = file_inode(filp);
-  struct vtfs_entry *entry;
-  loff_t pos = 2;
+  const size_t resp_sz = 4096;
+  char *resp;
+  char ino_s[32], start_s[32];
+  u32 count = 0, i;
+  size_t pos_buf = sizeof(u32);
+  int err;
 
   if (!dir_emit_dots(filp, ctx))
     return 0;
 
-  mutex_lock(&vtfs_lock);
-  list_for_each_entry(entry, &vtfs_entries, list) {
-    if (entry->parent_ino != dir_inode->i_ino)
-      continue;
+  resp = kmalloc(resp_sz, GFP_KERNEL);
+  if (!resp)
+    return -ENOMEM;
 
-    if (pos >= ctx->pos) {
-      unsigned char dtype = S_ISDIR(entry->node->mode) ? DT_DIR : DT_REG;
-      if (!dir_emit(ctx, entry->name, strlen(entry->name),
-                    entry->node->ino, dtype)) {
-        mutex_unlock(&vtfs_lock);
-        return 0;
-      }
-      ctx->pos++;
-    }
-    pos++;
+  snprintf(ino_s, sizeof(ino_s), "%lu", dir_inode->i_ino);
+  snprintf(start_s, sizeof(start_s), "%lld", ctx->pos - 2);
+
+  err = map_http_err(vtfs_http_call(vtfs_token, "list", resp, resp_sz, 2,
+                                    "parent_ino", ino_s, "start", start_s));
+  if (err) {
+    kfree(resp);
+    return err;
   }
-  mutex_unlock(&vtfs_lock);
+
+  memcpy(&count, resp, sizeof(u32));
+  for (i = 0; i < count; i++) {
+    u64 child_ino;
+    u8 dtype, nlen;
+    char name_buf[MAX_NAME_LEN + 1];
+
+    if (pos_buf + sizeof(u64) + 2 > resp_sz)
+      break;
+    memcpy(&child_ino, resp + pos_buf, sizeof(u64));
+    pos_buf += sizeof(u64);
+    dtype = (u8)resp[pos_buf++];
+    nlen = (u8)resp[pos_buf++];
+
+    if (nlen > MAX_NAME_LEN || pos_buf + nlen > resp_sz)
+      break;
+    memcpy(name_buf, resp + pos_buf, nlen);
+    name_buf[nlen] = '\0';
+    pos_buf += nlen;
+
+    if (!dir_emit(ctx, name_buf, nlen, (ino_t)child_ino, dtype))
+      break;
+    ctx->pos++;
+  }
+
+  kfree(resp);
   return 0;
 }
 
@@ -671,27 +529,23 @@ static struct file_operations vtfs_file_ops = {
 };
 
 static int vtfs_fill_super(struct super_block *sb, void *data, int silent) {
-  struct vtfs_node_meta root_meta;
+  struct vtfs_wire_meta root_meta;
   struct inode *inode;
   int err;
 
-  err = ram_init_root(&root_meta);
+  err = http_init_root(&root_meta);
   if (err)
     return err;
 
   inode = vtfs_iget(sb, NULL, &root_meta);
-  if (IS_ERR(inode)) {
-    ram_clear();
+  if (IS_ERR(inode))
     return PTR_ERR(inode);
-  }
 
   sb->s_root = d_make_root(inode);
-  if (sb->s_root == NULL) {
-    ram_clear();
+  if (sb->s_root == NULL)
     return -ENOMEM;
-  }
 
-  LOG("Superblock filled, root ino=%d\n", ROOT_INO);
+  LOG("Superblock filled via HTTP backend, root ino=%llu\n", root_meta.ino);
   return 0;
 }
 
@@ -701,9 +555,17 @@ static struct dentry *vtfs_mount(
     const char *token,
     void *data
 ) {
-  struct dentry *ret = mount_nodev(fs_type, flags, data, vtfs_fill_super);
+  struct dentry *ret;
+
+  if (token && token[0] != '\0' && strlen(token) <= 80) {
+    encode(token, vtfs_token);
+  } else {
+    strscpy(vtfs_token, "vtfs", sizeof(vtfs_token));
+  }
+
+  ret = mount_nodev(fs_type, flags, data, vtfs_fill_super);
   if (IS_ERR(ret)) {
-    pr_err("[" MODULE_NAME "]: Can't mount file system\n");
+    pr_err("[" MODULE_NAME "]: Can't mount file system (check if Python server is running!)\n");
   } else {
     LOG("Mounted successfully (token=%s)\n", token ? token : "none");
   }
@@ -712,7 +574,6 @@ static struct dentry *vtfs_mount(
 
 static void vtfs_kill_sb(struct super_block *sb) {
   kill_anon_super(sb);
-  ram_clear();
   LOG("vtfs super block is destroyed. Unmount successfully.\n");
 }
 
@@ -729,13 +590,12 @@ static int __init vtfs_init(void) {
     pr_err("[" MODULE_NAME "]: Failed to register filesystem: %d\n", err);
     return err;
   }
-  LOG("VTFS joined the kernel\n");
+  LOG("VTFS (HTTP/Telegram) joined the kernel\n");
   return 0;
 }
 
 static void __exit vtfs_exit(void) {
   unregister_filesystem(&vtfs_fs_type);
-  ram_clear();
   LOG("VTFS left the kernel\n");
 }
 

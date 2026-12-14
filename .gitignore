@@ -72,3 +72,12 @@ modules.order
 # Clangd
 compile_commands.json
 .cache/
+.env
+*.session
+*.session-journal
+*.o
+*.ko
+*.mod*
+.cache/
+modules.order
+Module.symvers
