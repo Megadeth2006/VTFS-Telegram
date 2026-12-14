@@ -16,6 +16,9 @@ MODULE_DESCRIPTION("A simple FS kernel module");
 
 static struct inode_operations vtfs_inode_ops;
 static struct file_operations vtfs_dir_ops;
+static struct file_operations vtfs_file_ops = {};
+
+static unsigned int mask = 0;
 
 static struct inode *vtfs_get_inode(
     struct super_block *sb,
@@ -32,6 +35,7 @@ static struct inode *vtfs_get_inode(
       inode->i_fop = &vtfs_dir_ops;
     } else if (S_ISREG(mode)) {
       inode->i_op = &vtfs_inode_ops;
+      inode->i_fop = &vtfs_file_ops;
     }
   }
   return inode;
@@ -45,16 +49,62 @@ static struct dentry *vtfs_lookup(
   ino_t parent_ino = parent_inode->i_ino;
   const char *name = child_dentry->d_name.name;
 
-  if (parent_ino == 1000 && strcmp(name, "test.txt") == 0) {
+  if (parent_ino == 1000 && strcmp(name, "test.txt") == 0 && (mask & 1)) {
     struct inode *inode =
         vtfs_get_inode(parent_inode->i_sb, parent_inode, S_IFREG | 0777, 101);
     d_add(child_dentry, inode);
-  } else if (parent_ino == 1000 && strcmp(name, "dir") == 0) {
+  } else if (parent_ino == 1000 && strcmp(name, "new_file.txt") == 0 && (mask & 2)) {
     struct inode *inode =
-        vtfs_get_inode(parent_inode->i_sb, parent_inode, S_IFDIR | 0777, 200);
+        vtfs_get_inode(parent_inode->i_sb, parent_inode, S_IFREG | 0777, 102);
     d_add(child_dentry, inode);
+  } else {
+    d_add(child_dentry, NULL);
   }
   return NULL;
+}
+
+static int vtfs_create(
+    struct mnt_idmap *idmap,
+    struct inode *parent_inode,
+    struct dentry *child_dentry,
+    umode_t mode,
+    bool excl
+) {
+  ino_t parent_ino = parent_inode->i_ino;
+  const char *name = child_dentry->d_name.name;
+
+  if (parent_ino == 1000 && strcmp(name, "test.txt") == 0) {
+    struct inode *inode =
+        vtfs_get_inode(parent_inode->i_sb, parent_inode, S_IFREG | 0777, 101);
+    if (!inode)
+      return -ENOMEM;
+    d_instantiate(child_dentry, inode);
+    mask |= 1;
+    return 0;
+  } else if (parent_ino == 1000 && strcmp(name, "new_file.txt") == 0) {
+    struct inode *inode =
+        vtfs_get_inode(parent_inode->i_sb, parent_inode, S_IFREG | 0777, 102);
+    if (!inode)
+      return -ENOMEM;
+    d_instantiate(child_dentry, inode);
+    mask |= 2;
+    return 0;
+  }
+  return -EPERM;
+}
+
+static int vtfs_unlink(struct inode *parent_inode, struct dentry *child_dentry) {
+  ino_t parent_ino = parent_inode->i_ino;
+  const char *name = child_dentry->d_name.name;
+
+  if (parent_ino == 1000 && strcmp(name, "test.txt") == 0) {
+    mask &= ~1;
+    return simple_unlink(parent_inode, child_dentry);
+  } else if (parent_ino == 1000 && strcmp(name, "new_file.txt") == 0) {
+    mask &= ~2;
+    return simple_unlink(parent_inode, child_dentry);
+  }
+  return -ENOENT;
 }
 
 static int vtfs_iterate_shared(struct file *filp, struct dir_context *ctx) {
@@ -65,13 +115,17 @@ static int vtfs_iterate_shared(struct file *filp, struct dir_context *ctx) {
 
   if (inode->i_ino == 1000) {
     if (ctx->pos == 2) {
-      if (!dir_emit(ctx, "test.txt", 8, 101, DT_REG))
-        return 0;
+      if (mask & 1) {
+        if (!dir_emit(ctx, "test.txt", 8, 101, DT_REG))
+          return 0;
+      }
       ctx->pos++;
     }
     if (ctx->pos == 3) {
-      if (!dir_emit(ctx, "dir", 3, 200, DT_DIR))
-        return 0;
+      if (mask & 2) {
+        if (!dir_emit(ctx, "new_file.txt", 12, 102, DT_REG))
+          return 0;
+      }
       ctx->pos++;
     }
   }
@@ -80,6 +134,8 @@ static int vtfs_iterate_shared(struct file *filp, struct dir_context *ctx) {
 
 static struct inode_operations vtfs_inode_ops = {
     .lookup = vtfs_lookup,
+    .create = vtfs_create,
+    .unlink = vtfs_unlink,
 };
 
 static struct file_operations vtfs_dir_ops = {
@@ -89,6 +145,7 @@ static struct file_operations vtfs_dir_ops = {
 static int vtfs_fill_super(struct super_block *sb, void *data, int silent) {
   struct inode *inode = vtfs_get_inode(sb, NULL, S_IFDIR | 0777, 1000);
 
+  mask = 0;
   sb->s_root = d_make_root(inode);
   if (sb->s_root == NULL) {
     return -ENOMEM;
