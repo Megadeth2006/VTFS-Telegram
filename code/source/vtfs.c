@@ -1,12 +1,17 @@
 #include <linux/err.h>
 #include <linux/fs.h>
 #include <linux/init.h>
+#include <linux/list.h>
 #include <linux/mnt_idmapping.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/printk.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 
 #define MODULE_NAME "vtfs"
+#define ROOT_INO 1000
+#define MAX_NAME_LEN 255
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("secs-dev");
@@ -14,29 +19,266 @@ MODULE_DESCRIPTION("A simple FS kernel module");
 
 #define LOG(fmt, ...) pr_info("[" MODULE_NAME "]: " fmt, ##__VA_ARGS__)
 
+/* хранилище в RAM - часть 6 таски*/
+
+struct vtfs_node {
+  ino_t ino;
+  umode_t mode;
+  unsigned int nlink;
+  size_t size;
+  char *data;
+  struct list_head list;
+};
+
+struct vtfs_entry {
+  ino_t parent_ino;
+  char name[MAX_NAME_LEN + 1];
+  struct vtfs_node *node;
+  struct list_head list;
+};
+
+struct vtfs_node_meta {
+  ino_t ino;
+  umode_t mode;
+  unsigned int nlink;
+  size_t size;
+};
+
+static LIST_HEAD(vtfs_nodes);
+static LIST_HEAD(vtfs_entries);
+static DEFINE_MUTEX(vtfs_lock);
+static ino_t next_ino = ROOT_INO + 1;
+
+static struct vtfs_node *ram_find_node(ino_t ino) {
+  struct vtfs_node *node;
+  list_for_each_entry(node, &vtfs_nodes, list) {
+    if (node->ino == ino)
+      return node;
+  }
+  return NULL;
+}
+
+static struct vtfs_entry *ram_find_entry(ino_t parent_ino, const char *name) {
+  struct vtfs_entry *entry;
+  list_for_each_entry(entry, &vtfs_entries, list) {
+    if (entry->parent_ino == parent_ino && strcmp(entry->name, name) == 0)
+      return entry;
+  }
+  return NULL;
+}
+
+static bool ram_has_children(ino_t dir_ino) {
+  struct vtfs_entry *entry;
+  list_for_each_entry(entry, &vtfs_entries, list) {
+    if (entry->parent_ino == dir_ino)
+      return true;
+  }
+  return false;
+}
+
+static void ram_clear(void) {
+  struct vtfs_entry *entry, *tmp_e;
+  struct vtfs_node *node, *tmp_n;
+
+  mutex_lock(&vtfs_lock);
+  list_for_each_entry_safe(entry, tmp_e, &vtfs_entries, list) {
+    list_del(&entry->list);
+    kfree(entry);
+  }
+  list_for_each_entry_safe(node, tmp_n, &vtfs_nodes, list) {
+    list_del(&node->list);
+    kfree(node->data);
+    kfree(node);
+  }
+  next_ino = ROOT_INO + 1;
+  mutex_unlock(&vtfs_lock);
+}
+
+static int ram_init_root(struct vtfs_node_meta *out_meta) {
+  struct vtfs_node *root;
+
+  ram_clear();
+  mutex_lock(&vtfs_lock);
+  root = kzalloc(sizeof(*root), GFP_KERNEL);
+  if (!root) {
+    mutex_unlock(&vtfs_lock);
+    return -ENOMEM;
+  }
+  root->ino = ROOT_INO;
+  root->mode = S_IFDIR | 0777;
+  root->nlink = 2;
+  root->size = 0;
+  root->data = NULL;
+  list_add_tail(&root->list, &vtfs_nodes);
+
+  out_meta->ino = root->ino;
+  out_meta->mode = root->mode;
+  out_meta->nlink = root->nlink;
+  out_meta->size = root->size;
+  mutex_unlock(&vtfs_lock);
+  return 0;
+}
+
+static int ram_lookup(ino_t parent_ino, const char *name, struct vtfs_node_meta *out_meta) {
+  struct vtfs_entry *entry;
+
+  mutex_lock(&vtfs_lock);
+  entry = ram_find_entry(parent_ino, name);
+  if (!entry) {
+    mutex_unlock(&vtfs_lock);
+    return -ENOENT;
+  }
+  out_meta->ino = entry->node->ino;
+  out_meta->mode = entry->node->mode;
+  out_meta->nlink = entry->node->nlink;
+  out_meta->size = entry->node->size;
+  mutex_unlock(&vtfs_lock);
+  return 0;
+}
+
+static int ram_create(ino_t parent_ino, const char *name, umode_t mode,
+                      struct vtfs_node_meta *out_meta) {
+  struct vtfs_node *parent_node, *node;
+  struct vtfs_entry *entry;
+
+  if (strlen(name) > MAX_NAME_LEN)
+    return -ENAMETOOLONG;
+
+  mutex_lock(&vtfs_lock);
+  parent_node = ram_find_node(parent_ino);
+  if (!parent_node || !S_ISDIR(parent_node->mode)) {
+    mutex_unlock(&vtfs_lock);
+    return -ENOENT;
+  }
+  if (ram_find_entry(parent_ino, name) != NULL) {
+    mutex_unlock(&vtfs_lock);
+    return -EEXIST;
+  }
+
+  node = kzalloc(sizeof(*node), GFP_KERNEL);
+  entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+  if (!node || !entry) {
+    kfree(node);
+    kfree(entry);
+    mutex_unlock(&vtfs_lock);
+    return -ENOMEM;
+  }
+
+  node->ino = next_ino++;
+  node->mode = mode;
+  node->nlink = S_ISDIR(mode) ? 2 : 1;
+  node->size = 0;
+  node->data = NULL;
+  list_add_tail(&node->list, &vtfs_nodes);
+
+  entry->parent_ino = parent_ino;
+  strscpy(entry->name, name, sizeof(entry->name));
+  entry->node = node;
+  list_add_tail(&entry->list, &vtfs_entries);
+
+  if (S_ISDIR(mode))
+    parent_node->nlink++;
+
+  out_meta->ino = node->ino;
+  out_meta->mode = node->mode;
+  out_meta->nlink = node->nlink;
+  out_meta->size = node->size;
+  mutex_unlock(&vtfs_lock);
+  return 0;
+}
+
+static int ram_unlink(ino_t parent_ino, const char *name) {
+  struct vtfs_entry *entry;
+  struct vtfs_node *node;
+
+  mutex_lock(&vtfs_lock);
+  entry = ram_find_entry(parent_ino, name);
+  if (!entry) {
+    mutex_unlock(&vtfs_lock);
+    return -ENOENT;
+  }
+  node = entry->node;
+  if (S_ISDIR(node->mode)) {
+    mutex_unlock(&vtfs_lock);
+    return -EISDIR;
+  }
+
+  list_del(&entry->list);
+  kfree(entry);
+
+  if (node->nlink > 0)
+    node->nlink--;
+  if (node->nlink == 0) {
+    list_del(&node->list);
+    kfree(node->data);
+    kfree(node);
+  }
+  mutex_unlock(&vtfs_lock);
+  return 0;
+}
+
+static int ram_rmdir(ino_t parent_ino, const char *name) {
+  struct vtfs_entry *entry;
+  struct vtfs_node *node, *parent_node;
+
+  mutex_lock(&vtfs_lock);
+  entry = ram_find_entry(parent_ino, name);
+  if (!entry) {
+    mutex_unlock(&vtfs_lock);
+    return -ENOENT;
+  }
+  node = entry->node;
+  if (!S_ISDIR(node->mode)) {
+    mutex_unlock(&vtfs_lock);
+    return -ENOTDIR;
+  }
+  if (ram_has_children(node->ino)) {
+    mutex_unlock(&vtfs_lock);
+    return -ENOTEMPTY;
+  }
+
+  parent_node = ram_find_node(parent_ino);
+  if (parent_node && parent_node->nlink > 0)
+    parent_node->nlink--;
+
+  list_del(&entry->list);
+  kfree(entry);
+  list_del(&node->list);
+  kfree(node);
+  mutex_unlock(&vtfs_lock);
+  return 0;
+}
+
+/* слой VFS части 6–7 */
+
 static struct inode_operations vtfs_inode_ops;
 static struct file_operations vtfs_dir_ops;
 static struct file_operations vtfs_file_ops = {};
 
-static unsigned int mask = 0;
-
-static struct inode *vtfs_get_inode(
+static struct inode *vtfs_iget(
     struct super_block *sb,
     const struct inode *dir,
-    umode_t mode,
-    int i_ino
+    const struct vtfs_node_meta *meta
 ) {
-  struct inode *inode = new_inode(sb);
-  if (inode != NULL) {
-    inode_init_owner(&nop_mnt_idmap, inode, dir, mode);
-    inode->i_ino = i_ino;
-    if (S_ISDIR(mode)) {
+  struct inode *inode = iget_locked(sb, meta->ino);
+  if (!inode)
+    return ERR_PTR(-ENOMEM);
+
+  if (inode->i_state & I_NEW) {
+    inode_init_owner(&nop_mnt_idmap, inode, dir, meta->mode);
+    set_nlink(inode, meta->nlink);
+    inode->i_size = meta->size;
+    if (S_ISDIR(meta->mode)) {
       inode->i_op = &vtfs_inode_ops;
       inode->i_fop = &vtfs_dir_ops;
-    } else if (S_ISREG(mode)) {
+    } else {
       inode->i_op = &vtfs_inode_ops;
       inode->i_fop = &vtfs_file_ops;
     }
+    unlock_new_inode(inode);
+  } else {
+    set_nlink(inode, meta->nlink);
+    inode->i_size = meta->size;
   }
   return inode;
 }
@@ -46,21 +288,20 @@ static struct dentry *vtfs_lookup(
     struct dentry *child_dentry,
     unsigned int flag
 ) {
-  ino_t parent_ino = parent_inode->i_ino;
-  const char *name = child_dentry->d_name.name;
+  struct vtfs_node_meta meta;
+  struct inode *inode = NULL;
+  int err;
 
-  if (parent_ino == 1000 && strcmp(name, "test.txt") == 0 && (mask & 1)) {
-    struct inode *inode =
-        vtfs_get_inode(parent_inode->i_sb, parent_inode, S_IFREG | 0777, 101);
-    d_add(child_dentry, inode);
-  } else if (parent_ino == 1000 && strcmp(name, "new_file.txt") == 0 && (mask & 2)) {
-    struct inode *inode =
-        vtfs_get_inode(parent_inode->i_sb, parent_inode, S_IFREG | 0777, 102);
-    d_add(child_dentry, inode);
-  } else {
-    d_add(child_dentry, NULL);
+  if (child_dentry->d_name.len > MAX_NAME_LEN)
+    return ERR_PTR(-ENAMETOOLONG);
+
+  err = ram_lookup(parent_inode->i_ino, child_dentry->d_name.name, &meta);
+  if (err == 0) {
+    inode = vtfs_iget(parent_inode->i_sb, parent_inode, &meta);
+    if (IS_ERR(inode))
+      return ERR_CAST(inode);
   }
-  return NULL;
+  return d_splice_alias(inode, child_dentry);
 }
 
 static int vtfs_create(
@@ -70,65 +311,88 @@ static int vtfs_create(
     umode_t mode,
     bool excl
 ) {
-  ino_t parent_ino = parent_inode->i_ino;
-  const char *name = child_dentry->d_name.name;
+  struct vtfs_node_meta meta;
+  struct inode *inode;
+  int err;
 
-  if (parent_ino == 1000 && strcmp(name, "test.txt") == 0) {
-    struct inode *inode =
-        vtfs_get_inode(parent_inode->i_sb, parent_inode, S_IFREG | 0777, 101);
-    if (!inode)
-      return -ENOMEM;
-    d_instantiate(child_dentry, inode);
-    mask |= 1;
-    return 0;
-  } else if (parent_ino == 1000 && strcmp(name, "new_file.txt") == 0) {
-    struct inode *inode =
-        vtfs_get_inode(parent_inode->i_sb, parent_inode, S_IFREG | 0777, 102);
-    if (!inode)
-      return -ENOMEM;
-    d_instantiate(child_dentry, inode);
-    mask |= 2;
-    return 0;
-  }
-  return -EPERM;
+  err = ram_create(parent_inode->i_ino, child_dentry->d_name.name,
+                   S_IFREG | 0777, &meta);
+  if (err)
+    return err;
+
+  inode = vtfs_iget(parent_inode->i_sb, parent_inode, &meta);
+  if (IS_ERR(inode))
+    return PTR_ERR(inode);
+
+  d_instantiate(child_dentry, inode);
+  return 0;
 }
 
 static int vtfs_unlink(struct inode *parent_inode, struct dentry *child_dentry) {
-  ino_t parent_ino = parent_inode->i_ino;
-  const char *name = child_dentry->d_name.name;
+  int err = ram_unlink(parent_inode->i_ino, child_dentry->d_name.name);
+  if (err)
+    return err;
 
-  if (parent_ino == 1000 && strcmp(name, "test.txt") == 0) {
-    mask &= ~1;
-    return simple_unlink(parent_inode, child_dentry);
-  } else if (parent_ino == 1000 && strcmp(name, "new_file.txt") == 0) {
-    mask &= ~2;
-    return simple_unlink(parent_inode, child_dentry);
-  }
-  return -ENOENT;
+  return simple_unlink(parent_inode, child_dentry);
+}
+
+static int vtfs_mkdir(
+    struct mnt_idmap *idmap,
+    struct inode *parent_inode,
+    struct dentry *child_dentry,
+    umode_t mode
+) {
+  struct vtfs_node_meta meta;
+  struct inode *inode;
+  int err;
+
+  err = ram_create(parent_inode->i_ino, child_dentry->d_name.name,
+                   S_IFDIR | 0777, &meta);
+  if (err)
+    return err;
+
+  inode = vtfs_iget(parent_inode->i_sb, parent_inode, &meta);
+  if (IS_ERR(inode))
+    return PTR_ERR(inode);
+
+  inc_nlink(parent_inode);
+  d_instantiate(child_dentry, inode);
+  return 0;
+}
+
+static int vtfs_rmdir(struct inode *parent_inode, struct dentry *child_dentry) {
+  int err = ram_rmdir(parent_inode->i_ino, child_dentry->d_name.name);
+  if (err)
+    return err;
+
+  return simple_rmdir(parent_inode, child_dentry);
 }
 
 static int vtfs_iterate_shared(struct file *filp, struct dir_context *ctx) {
-  struct inode *inode = file_inode(filp);
+  struct inode *dir_inode = file_inode(filp);
+  struct vtfs_entry *entry;
+  loff_t pos = 2;
 
   if (!dir_emit_dots(filp, ctx))
     return 0;
 
-  if (inode->i_ino == 1000) {
-    if (ctx->pos == 2) {
-      if (mask & 1) {
-        if (!dir_emit(ctx, "test.txt", 8, 101, DT_REG))
-          return 0;
+  mutex_lock(&vtfs_lock);
+  list_for_each_entry(entry, &vtfs_entries, list) {
+    if (entry->parent_ino != dir_inode->i_ino)
+      continue;
+
+    if (pos >= ctx->pos) {
+      unsigned char dtype = S_ISDIR(entry->node->mode) ? DT_DIR : DT_REG;
+      if (!dir_emit(ctx, entry->name, strlen(entry->name),
+                    entry->node->ino, dtype)) {
+        mutex_unlock(&vtfs_lock);
+        return 0;
       }
       ctx->pos++;
     }
-    if (ctx->pos == 3) {
-      if (mask & 2) {
-        if (!dir_emit(ctx, "new_file.txt", 12, 102, DT_REG))
-          return 0;
-      }
-      ctx->pos++;
-    }
+    pos++;
   }
+  mutex_unlock(&vtfs_lock);
   return 0;
 }
 
@@ -136,6 +400,8 @@ static struct inode_operations vtfs_inode_ops = {
     .lookup = vtfs_lookup,
     .create = vtfs_create,
     .unlink = vtfs_unlink,
+    .mkdir = vtfs_mkdir,
+    .rmdir = vtfs_rmdir,
 };
 
 static struct file_operations vtfs_dir_ops = {
@@ -143,15 +409,27 @@ static struct file_operations vtfs_dir_ops = {
 };
 
 static int vtfs_fill_super(struct super_block *sb, void *data, int silent) {
-  struct inode *inode = vtfs_get_inode(sb, NULL, S_IFDIR | 0777, 1000);
+  struct vtfs_node_meta root_meta;
+  struct inode *inode;
+  int err;
 
-  mask = 0;
+  err = ram_init_root(&root_meta);
+  if (err)
+    return err;
+
+  inode = vtfs_iget(sb, NULL, &root_meta);
+  if (IS_ERR(inode)) {
+    ram_clear();
+    return PTR_ERR(inode);
+  }
+
   sb->s_root = d_make_root(inode);
   if (sb->s_root == NULL) {
+    ram_clear();
     return -ENOMEM;
   }
 
-  LOG("Superblock filled, root ino=1000\n");
+  LOG("Superblock filled, root ino=%d\n", ROOT_INO);
   return 0;
 }
 
@@ -172,6 +450,7 @@ static struct dentry *vtfs_mount(
 
 static void vtfs_kill_sb(struct super_block *sb) {
   kill_anon_super(sb);
+  ram_clear();
   LOG("vtfs super block is destroyed. Unmount successfully.\n");
 }
 
@@ -194,6 +473,7 @@ static int __init vtfs_init(void) {
 
 static void __exit vtfs_exit(void) {
   unregister_filesystem(&vtfs_fs_type);
+  ram_clear();
   LOG("VTFS left the kernel\n");
 }
 
