@@ -51,7 +51,7 @@ class TelegramBackend:
     def connect_and_replay(self, fs: "VtfsStorage", reset_first: bool = False):
         async def _init():
             self.client = TelegramClient(self.session_path, self.api_id, self.api_hash, loop=self.loop)
-            await self.client.start()
+            await self.client.start() # type: ignore
 
             if self.chat_target.lower() == "me":
                 self.entity = await self.client.get_entity("me")
@@ -65,19 +65,19 @@ class TelegramBackend:
                 matched = next((d.entity for d in dialogs if d.name == self.chat_target), None)
                 if matched is None:
                     raise RuntimeError(
-                        f"Не найден чат/канал '{self.chat_target}'. "
-                        "Создай приватный канал с таким именем или поставь TG_CHAT=me"
+                        f"не найден чат/канал '{self.chat_target}'. "
+                        "надо приватный канал создать"
                     )
                 self.entity = matched
 
             if reset_first:
-                await self.client.send_message(self.entity, f"🧹 {RESET_MARKER}")
-                print("[TG] Отправлен маркер сброса истории VTFS_RESET")
+                await self.client.send_message(self.entity, f"Разграничитель прошлой истории {RESET_MARKER}") # type: ignore
+                print("[TG] отправлен маркер сброса истории VTFS_RESET")
                 return
 
-            print("[TG] Загрузка истории сообщений из Telegram...")
+            print("[TG] загрузка истории сообщений из telegram")
             replayed = 0
-            async for msg in self.client.iter_messages(self.entity, limit=None, reverse=True):
+            async for msg in self.client.iter_messages(self.entity, limit=None, reverse=True): # type: ignore
                 text = msg.message or ""
                 if RESET_MARKER in text:
                     fs.reset()
@@ -88,7 +88,7 @@ class TelegramBackend:
                         payload = json.loads(line[len(WAL_PREFIX):])
                         fs.apply_op(payload, record=False)
                         replayed += 1
-            print(f"[TG] Восстановлено операций из Telegram: {replayed}")
+            print(f"[TG] восстановлено операций из Telegram {replayed}")
 
         self.loop.run_until_complete(_init())
 
@@ -101,13 +101,13 @@ class TelegramBackend:
                     continue
                 while True:
                     try:
-                        self.loop.run_until_complete(self.client.send_message(self.entity, text))
+                        self.loop.run_until_complete(self.client.send_message(self.entity, text)) # type: ignore
                         break
                     except FloodWaitError as e:
                         print(f"[TG] FloodWait {e.seconds}s, жду...")
                         self.stop_event.wait(e.seconds + 1)
                     except Exception as e:
-                        print(f"[TG] Ошибка отправки сообщения: {e}")
+                        print(f"[TG] ошибка отправки сообщения: {e}")
                         break
                 self.msg_queue.task_done()
 
@@ -119,7 +119,7 @@ class TelegramBackend:
         self.msg_queue.put(msg)
 
     def close(self):
-        print("[TG] Ожидание доотправки сообщений в Telegram...")
+        print("[TG] ожидание доотправки сообщений в telegram")
         self.msg_queue.join()
         self.stop_event.set()
         if self.worker_thread:
@@ -187,7 +187,7 @@ class VtfsStorage:
             if ino >= self.next_ino:
                 self.next_ino = ino + 1
             if record and self.tg:
-                icon = "📁 MKDIR" if stat.S_ISDIR(mode) else "📄 CREATE"
+                icon = "MKDIR" if stat.S_ISDIR(mode) else "CREATE"
                 self.tg.enqueue(f"{icon} `{name}` (ino={ino}, parent={p_ino})", op)
 
         elif kind == "unlink":
@@ -200,7 +200,7 @@ class VtfsStorage:
                     if node["nlink"] == 0:
                         self.nodes.pop(e["ino"], None)
             if record and self.tg:
-                self.tg.enqueue(f"🗑 UNLINK `{op['name']}` (parent={op['parent_ino']})", op)
+                self.tg.enqueue(f"UNLINK `{op['name']}` (parent={op['parent_ino']})", op)
 
         elif kind == "rmdir":
             idx, e = self._find_entry(op["parent_ino"], op["name"])
@@ -212,7 +212,7 @@ class VtfsStorage:
                         1, self.nodes[op["parent_ino"]]["nlink"] - 1
                     )
             if record and self.tg:
-                self.tg.enqueue(f"📁🗑 RMDIR `{op['name']}` (parent={op['parent_ino']})", op)
+                self.tg.enqueue(f"RMDIR `{op['name']}` (parent={op['parent_ino']})", op)
 
         elif kind == "link":
             p_ino = op["parent_ino"]
@@ -222,7 +222,7 @@ class VtfsStorage:
             if t_ino in self.nodes:
                 self.nodes[t_ino]["nlink"] += 1
             if record and self.tg:
-                self.tg.enqueue(f"🔗 LINK `{name}` -> ino={t_ino} (parent={p_ino})", op)
+                self.tg.enqueue(f"LINK `{name}` -> ino={t_ino} (parent={p_ino})", op)
 
         elif kind == "truncate":
             node = self.nodes.get(op["ino"])
@@ -233,7 +233,7 @@ class VtfsStorage:
                 elif new_size > len(node["data"]):
                     node["data"].extend(b"\x00" * (new_size - len(node["data"])))
             if record and self.tg:
-                self.tg.enqueue(f"✂️ TRUNCATE ino={op['ino']} -> size={op['size']}", op)
+                self.tg.enqueue(f"TRUNCATE ino={op['ino']} -> size={op['size']}", op)
 
         elif kind == "write":
             node = self.nodes.get(op["ino"])
@@ -249,7 +249,7 @@ class VtfsStorage:
                         chr(b) if 32 <= b <= 126 else "." for b in raw[:80]
                     )
                     self.tg.enqueue(
-                        f"✏️ WRITE ino={op['ino']} (+{len(raw)}B, total={len(node['data'])}B): `{preview}`",
+                        f"WRITE ino={op['ino']} (+{len(raw)}B, total={len(node['data'])}B): `{preview}`",
                         op,
                     )
 
@@ -381,7 +381,7 @@ class VtfsHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format, *args):
-        print(f"[HTTP] {format % args}")
+        print(f"[http] {format % args}")
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -417,7 +417,7 @@ class VtfsHandler(BaseHTTPRequestHandler):
             else:
                 status, payload = errno.ENOSYS, b""
         except Exception as e:
-            print(f"[HTTP] Error in {method}: {e}")
+            print(f"[http] error in {method}: {e}")
             status, payload = errno.EIO, b""
 
         body = struct.pack("<q", status) + payload
@@ -445,15 +445,15 @@ def main():
         STORAGE = VtfsStorage(tg)
         tg.connect_and_replay(STORAGE, reset_first=reset_flag)
     else:
-        print("[WARN] API_ID/API_HASH не заданы — запуск в локальном RAM-режиме без Telegram")
+        print("[warning] API_ID/API_HASH не заданы - запуск в локальном ram-режиме без telegram")
         STORAGE = VtfsStorage(None)
 
     server = ThreadingHTTPServer(("0.0.0.0", 8080), VtfsHandler)
-    print("[HTTP] Сервер запущен на 0.0.0.0:8080 (Ctrl+C для остановки)")
+    print("[http] Сервер запущен на 0.0.0.0:8080 \nCtrl+C для остановки")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n[HTTP] Остановка сервера...")
+        print("\n[http] остановка сервера")
     finally:
         server.server_close()
         if tg:

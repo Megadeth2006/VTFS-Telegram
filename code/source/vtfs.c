@@ -33,7 +33,7 @@ struct vtfs_wire_meta {
   u64 size;
 } __attribute__((packed));
 
-/* =================== HTTP-прослойка (Часть 10) =================== */
+/* http прослойка часть 10 */
 
 static int map_http_err(int64_t ret) {
   if (ret == 0)
@@ -186,7 +186,7 @@ static int http_write_chunk(ino_t ino, loff_t offset, bool append,
   return map_http_err(ret);
 }
 
-/* =================== Слой VFS =================== */
+/*  Слой VFS */
 
 static struct inode_operations vtfs_inode_ops;
 static struct file_operations vtfs_dir_ops;
