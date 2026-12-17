@@ -39,6 +39,10 @@ struct vtfs_wire_meta {
   u32 gid;
 } __attribute__((packed));
 
+static int mac_user_level = 0;
+module_param(mac_user_level, int, 0644);
+MODULE_PARM_DESC(mac_user_level, "MAC clearance level (0=Public, 1=Secret)");
+
 
 static int map_http_err(int64_t ret) {
   if (ret == 0)
@@ -299,6 +303,8 @@ static int vtfs_create(
   if (IS_ERR(inode))
     return PTR_ERR(inode);
 
+  inode->i_private = (void *)(uintptr_t)mac_user_level; 
+
   d_instantiate(child_dentry, inode);
   return 0;
 }
@@ -405,7 +411,27 @@ static int vtfs_permission(
     struct inode *inode,
     int mask
 ) {
-  return generic_permission(idmap, inode, mask);
+  int err;
+
+  // дискреционная модель - проверка chmod/chown
+  err = generic_permission(idmap, inode, mask);
+  if (err)
+    return err;
+
+  // мандатная модель (MAC - модель Белла - Лападулы для файлов)
+  if (S_ISREG(inode->i_mode)) {
+    int file_level = (int)(uintptr_t)inode->i_private;
+
+    // no read up: нельзя читать файл выше своего допуска
+    if ((mask & MAY_READ) && mac_user_level < file_level)
+      return -EACCES;
+
+    // no write down: нельзя писать в файл ниже своего допуска (защита от утечки)
+    if ((mask & (MAY_WRITE | MAY_APPEND)) && mac_user_level > file_level)
+      return -EACCES;
+  }
+
+  return 0;
 }
 
 static ssize_t vtfs_read(
