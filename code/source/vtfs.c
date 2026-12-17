@@ -9,6 +9,10 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
+#include <linux/cred.h>
+#include <linux/kernel.h>
+#include <linux/uidgid.h>
+#include <linux/user_namespace.h>
 
 #include "http.h"
 
@@ -31,9 +35,10 @@ struct vtfs_wire_meta {
   u32 mode;
   u32 nlink;
   u64 size;
+  u32 uid;
+  u32 gid;
 } __attribute__((packed));
 
-/* http прослойка часть 10 */
 
 static int map_http_err(int64_t ret) {
   if (ret == 0)
@@ -52,9 +57,13 @@ static char *alloc_encoded(const char *src) {
   return dst;
 }
 
-static int http_init_root(struct vtfs_wire_meta *meta) {
-  int64_t ret = vtfs_http_call(vtfs_token, "init_root", (char *)meta,
-                               sizeof(*meta), 0);
+static int http_init_root(u32 uid, u32 gid, struct vtfs_wire_meta *meta) {
+  char uid_s[32], gid_s[32];
+  int64_t ret;
+  snprintf(uid_s, sizeof(uid_s), "%u", uid);
+  snprintf(gid_s, sizeof(gid_s), "%u", gid);
+  ret = vtfs_http_call(vtfs_token, "init_root", (char *)meta,
+                               sizeof(*meta), 2, "uid", uid_s, "gid", gid_s);
   return map_http_err(ret);
 }
 
@@ -74,9 +83,9 @@ static int http_lookup(ino_t parent_ino, const char *name,
   return map_http_err(ret);
 }
 
-static int http_create(ino_t parent_ino, const char *name, umode_t mode,
+static int http_create(ino_t parent_ino, const char *name, umode_t mode, u32 uid, u32 gid,
                        struct vtfs_wire_meta *meta) {
-  char p_ino[32], mode_s[32];
+  char p_ino[32], mode_s[32], uid_s[32], gid_s[32];
   char *enc_name;
   int64_t ret;
 
@@ -89,9 +98,11 @@ static int http_create(ino_t parent_ino, const char *name, umode_t mode,
 
   snprintf(p_ino, sizeof(p_ino), "%lu", parent_ino);
   snprintf(mode_s, sizeof(mode_s), "%u", mode);
+  snprintf(uid_s, sizeof(uid_s), "%u", uid);
+  snprintf(gid_s, sizeof(gid_s), "%u", gid);
 
-  ret = vtfs_http_call(vtfs_token, "create", (char *)meta, sizeof(*meta), 3,
-                       "parent_ino", p_ino, "name", enc_name, "mode", mode_s);
+  ret = vtfs_http_call(vtfs_token, "create", (char *)meta, sizeof(*meta), 5,
+                       "parent_ino", p_ino, "name", enc_name, "mode", mode_s, "uid", uid_s, "gid", gid_s);
   kfree(enc_name);
   return map_http_err(ret);
 }
@@ -157,6 +168,21 @@ static int http_truncate(ino_t ino, size_t new_size) {
   return map_http_err(ret);
 }
 
+static int http_setattr(ino_t ino, u32 mode, u32 uid, u32 gid) {
+  char ino_s[32], mode_s[32], uid_s[32], gid_s[32], dummy[16];
+  int64_t ret;
+
+  snprintf(ino_s, sizeof(ino_s), "%lu", ino);
+  snprintf(mode_s, sizeof(mode_s), "%u", mode);
+  snprintf(uid_s, sizeof(uid_s), "%u", uid);
+  snprintf(gid_s, sizeof(gid_s), "%u", gid);
+
+  ret = vtfs_http_call(vtfs_token, "setattr", dummy, sizeof(dummy), 4,
+                       "ino", ino_s, "mode", mode_s,
+                       "uid", uid_s, "gid", gid_s);
+  return map_http_err(ret);
+}
+
 static int http_write_chunk(ino_t ino, loff_t offset, bool append,
                             const char *data, size_t len, u64 *out_new_size) {
   char ino_s[32], off_s[32];
@@ -186,7 +212,7 @@ static int http_write_chunk(ino_t ino, loff_t offset, bool append,
   return map_http_err(ret);
 }
 
-/*  Слой VFS */
+/*  vfs */
 
 static struct inode_operations vtfs_inode_ops;
 static struct file_operations vtfs_dir_ops;
@@ -203,8 +229,13 @@ static struct inode *vtfs_iget(
 
   if (inode->i_state & I_NEW) {
     inode_init_owner(&nop_mnt_idmap, inode, dir, (umode_t)meta->mode);
+    inode->i_uid = make_kuid(&init_user_ns, meta->uid);
+    inode->i_gid = make_kgid(&init_user_ns, meta->gid);
+
     set_nlink(inode, meta->nlink);
+
     inode->i_size = (loff_t)meta->size;
+
     if (S_ISDIR(meta->mode)) {
       inode->i_op = &vtfs_inode_ops;
       inode->i_fop = &vtfs_dir_ops;
@@ -214,8 +245,12 @@ static struct inode *vtfs_iget(
     }
     unlock_new_inode(inode);
   } else {
+    inode->i_mode = (umode_t)meta->mode;
+    inode->i_uid = make_kuid(&init_user_ns, meta->uid);
+    inode->i_gid = make_kgid(&init_user_ns, meta->gid);
     set_nlink(inode, meta->nlink);
     inode->i_size = (loff_t)meta->size;
+    
   }
   return inode;
 }
@@ -253,9 +288,10 @@ static int vtfs_create(
   struct vtfs_wire_meta meta;
   struct inode *inode;
   int err;
-
+  u32 uid = from_kuid(&init_user_ns, current_fsuid());
+  u32 gid = from_kgid(&init_user_ns, current_fsgid());
   err = http_create(parent_inode->i_ino, child_dentry->d_name.name,
-                    S_IFREG | 0777, &meta);
+                    S_IFREG | (mode & 0777), uid, gid, &meta);
   if (err)
     return err;
 
@@ -284,9 +320,10 @@ static int vtfs_mkdir(
   struct vtfs_wire_meta meta;
   struct inode *inode;
   int err;
-
+  u32 uid = from_kuid(&init_user_ns, current_fsuid());
+  u32 gid = from_kgid(&init_user_ns, current_fsgid());
   err = http_create(parent_inode->i_ino, child_dentry->d_name.name,
-                    S_IFDIR | 0777, &meta);
+                    S_IFDIR | (mode & 0777), uid, gid, &meta);
   if (err)
     return err;
 
@@ -346,9 +383,29 @@ static int vtfs_setattr(
       return err;
     truncate_setsize(inode, attr->ia_size);
   }
+  if (attr->ia_valid & (ATTR_MODE | ATTR_UID | ATTR_GID)) {
+    u32 new_mode = (attr->ia_valid & ATTR_MODE) ? attr->ia_mode : inode->i_mode;
+    u32 new_uid = (attr->ia_valid & ATTR_UID)
+                      ? from_kuid(&init_user_ns, attr->ia_uid)
+                      : from_kuid(&init_user_ns, inode->i_uid);
+    u32 new_gid = (attr->ia_valid & ATTR_GID)
+                      ? from_kgid(&init_user_ns, attr->ia_gid)
+                      : from_kgid(&init_user_ns, inode->i_gid);
+    err = http_setattr(inode->i_ino, new_mode, new_uid, new_gid);
+    if (err)
+      return err;
+  }
 
   setattr_copy(idmap, inode, attr);
   return 0;
+}
+
+static int vtfs_permission(
+    struct mnt_idmap *idmap,
+    struct inode *inode,
+    int mask
+) {
+  return generic_permission(idmap, inode, mask);
 }
 
 static ssize_t vtfs_read(
@@ -517,6 +574,7 @@ static struct inode_operations vtfs_inode_ops = {
     .rmdir = vtfs_rmdir,
     .link = vtfs_link,
     .setattr = vtfs_setattr,
+    .permission = vtfs_permission,
 };
 
 static struct file_operations vtfs_dir_ops = {
@@ -532,8 +590,23 @@ static int vtfs_fill_super(struct super_block *sb, void *data, int silent) {
   struct vtfs_wire_meta root_meta;
   struct inode *inode;
   int err;
-
-  err = http_init_root(&root_meta);
+  u32 root_uid = 0, root_gid = 0;
+  if (data) {
+    char opts[128];
+    char *opt, *p;
+    strscpy(opts, (const char *)data, sizeof(opts));
+    p = opts;
+    while ((opt = strsep(&p, ",")) != NULL) {
+      if (strncmp(opt, "uid=", 4) == 0) {
+        if (kstrtou32(opt + 4, 10, &root_uid) != 0)
+          return -EINVAL;
+      } else if (strncmp(opt, "gid=", 4) == 0) {
+        if (kstrtou32(opt + 4, 10, &root_gid) != 0)
+          return -EINVAL;
+      }
+    }
+  }
+  err = http_init_root(root_uid, root_gid, &root_meta);
   if (err)
     return err;
 

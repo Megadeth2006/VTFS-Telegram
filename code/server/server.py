@@ -15,6 +15,10 @@ from urllib.parse import parse_qs, urlparse
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError
 
+#поддержать дискреционную модель доступа и мандатную модель, чтобы работало без sudo, если необходимо
+#файловые системы - какие есть
+
+
 ROOT_INO = 1000
 DT_DIR = 4
 DT_REG = 8
@@ -141,6 +145,8 @@ class VtfsStorage:
     def reset(self):
         self.nodes = {
             ROOT_INO: {
+                "uid": 0,
+                "gid": 0,
                 "ino": ROOT_INO,
                 "mode": S_IFDIR | 0o777,
                 "nlink": 2,
@@ -161,11 +167,13 @@ class VtfsStorage:
 
     def _pack_meta(self, node: dict) -> bytes:
         return struct.pack(
-            "<QIIQ",
+            "<QIIQII",
             node["ino"],
             node["mode"],
             node["nlink"],
             len(node["data"]),
+            node.get("uid", 0),
+            node.get("gid", 0),
         )
 
     def apply_op(self, op: dict, record: bool = True):
@@ -180,6 +188,8 @@ class VtfsStorage:
                 "mode": mode,
                 "nlink": 2 if stat.S_ISDIR(mode) else 1,
                 "data": bytearray(),
+                "uid": op.get("uid", 0),
+                "gid": op.get("gid", 0),
             }
             self.entries.append({"parent_ino": p_ino, "name": name, "ino": ino})
             if stat.S_ISDIR(mode) and p_ino in self.nodes:
@@ -252,10 +262,26 @@ class VtfsStorage:
                         f"WRITE ino={op['ino']} (+{len(raw)}B, total={len(node['data'])}B): `{preview}`",
                         op,
                     )
+        elif kind == "setattr":
+            node = self.nodes.get(op["ino"])
+            if node is not None:
+                node["mode"] = op["mode"]
+                node["uid"] = op["uid"]
+                node["gid"] = op["gid"]
+            if record and self.tg:
+                self.tg.enqueue(
+                    f"SETATTR ino={op['ino']} mode={oct(op['mode'] & 0o777)} uid={op['uid']} gid={op['gid']}",
+                    op,
+                )
 
-    def init_root(self):
+    def init_root(self,uid: int = 0, gid: int = 0):
         with self.lock:
-            return 0, self._pack_meta(self.nodes[ROOT_INO])
+            
+            root = self.nodes[ROOT_INO]
+            root["uid"] = uid
+            root["gid"] = gid
+            root["mode"] = S_IFDIR | (0o755 if uid != 0 else 0o777)
+            return 0, self._pack_meta(root)
 
     def lookup(self, parent_ino: int, name: str):
         with self.lock:
@@ -284,7 +310,7 @@ class VtfsStorage:
                 emitted += 1
             return 0, struct.pack("<I", emitted) + b"".join(chunks)
 
-    def create(self, parent_ino: int, name: str, mode: int):
+    def create(self, parent_ino: int, name: str, mode: int, uid: int = 0, gid: int = 0):
         with self.lock:
             p_node = self.nodes.get(parent_ino)
             if not p_node or not stat.S_ISDIR(p_node["mode"]):
@@ -294,9 +320,12 @@ class VtfsStorage:
                 return errno.EEXIST, b""
             ino = self.next_ino
             self.apply_op(
-                {"op": "create", "parent_ino": parent_ino, "name": name, "mode": mode, "ino": ino},
+                {"op": "create", "parent_ino": parent_ino, "name": name, "mode": mode, "uid": uid,
+                                "gid": gid, "ino": ino},
                 record=True,
+                
             )
+            
             return 0, self._pack_meta(self.nodes[ino])
 
     def unlink(self, parent_ino: int, name: str):
@@ -348,7 +377,18 @@ class VtfsStorage:
                 return errno.EISDIR, b""
             self.apply_op({"op": "truncate", "ino": ino, "size": size}, record=True)
             return 0, b""
-
+        
+    def setattr(self, ino: int, mode: int, uid: int, gid: int):
+        with self.lock:
+            node = self.nodes.get(ino)
+            if not node:
+                return errno.ENOENT, b""
+            self.apply_op(
+                {"op": "setattr", "ino": ino, "mode": mode, "uid": uid, "gid": gid},
+                record=True,
+            )
+            return 0, b""
+        
     def read(self, ino: int, offset: int, length: int):
         with self.lock:
             node = self.nodes.get(ino)
@@ -393,13 +433,14 @@ class VtfsHandler(BaseHTTPRequestHandler):
 
         try:
             if method == "init_root":
-                status, payload = STORAGE.init_root()
+                status, payload = STORAGE.init_root(int(arg("uid", "0")), int(arg("gid", "0")))
             elif method == "lookup":
                 status, payload = STORAGE.lookup(int(arg("parent_ino")), arg("name"))
             elif method == "list":
                 status, payload = STORAGE.list_dir(int(arg("parent_ino")), int(arg("start", "0")))
             elif method == "create":
-                status, payload = STORAGE.create(int(arg("parent_ino")), arg("name"), int(arg("mode")))
+                status, payload = STORAGE.create(int(arg("parent_ino")), arg("name"), int(arg("mode")), int(arg("uid", "0")), int(arg("gid", "0")),
+                                                 )
             elif method == "unlink":
                 status, payload = STORAGE.unlink(int(arg("parent_ino")), arg("name"))
             elif method == "rmdir":
@@ -414,6 +455,8 @@ class VtfsHandler(BaseHTTPRequestHandler):
                 status, payload = STORAGE.write(
                     int(arg("ino")), int(arg("offset")), arg("append") == "1", arg("data")
                 )
+            elif method == "setattr":
+                status, payload = STORAGE.setattr(int(arg("ino")), int(arg("mode")), int(arg("uid")), int(arg("gid")))
             else:
                 status, payload = errno.ENOSYS, b""
         except Exception as e:
